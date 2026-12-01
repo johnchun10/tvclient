@@ -147,10 +147,13 @@ class SiblingGroups:
 
 @dataclass(frozen=True)
 class ContractionResult:
-    """Classes that merged two or more children, and class calls with no child."""
+    """Classes that merged two or more children, class calls with no child, and
+    the nodes the merges removed: merged siblings plus their descendants merged
+    because they share a tool call."""
 
     merged_classes: int
     skipped_calls: int
+    merged_nodes: int
 
 
 @dataclass(frozen=True)
@@ -482,6 +485,7 @@ async def decode_response(reader: asyncio.StreamReader) -> object:
         return ContractionResult(
             merged_classes=await read_u32(reader),
             skipped_calls=await read_u32(reader),
+            merged_nodes=await read_u32(reader),
         )
 
     raise ValueError(f"unknown response type: {response_type}")
