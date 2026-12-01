@@ -450,7 +450,7 @@ class JobSummary:
     equal_comparisons: int = 0  # Comparisons that found equivalence
     fresh_starts: int = 0  # Sandboxes built fresh (no snapshot on the path)
     nodes_built: int = 0  # Distinct nodes whose sandbox was built, per group
-    merged_nodes: int = 0  # Nodes absorbed into another (sum of class size - 1)
+    merged_nodes: int = 0  # Nodes removed: merged siblings and their descendants merged with them
     completed: bool = False  # Reached the bottom of the graph
     preempted: bool = False  # Stopped before reaching the bottom
     walltime_s: float = 0.0
@@ -556,8 +556,7 @@ async def _contract_group(
         task_id, group.parent_path, result.classes, result.settled
     )
     summary.merges += applied.merged_classes
-    if applied.merged_classes:
-        summary.merged_nodes += sum(len(members) - 1 for members in result.classes)
+    summary.merged_nodes += applied.merged_nodes
 
 
 class Contractor:
