@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import List, Optional, Tuple, Type
+from typing import Callable, List, Optional, Tuple, Type
 
 from tvclient.client import FindResult, TVCacheClient
 from tvclient.sandbox import Sandbox
@@ -58,7 +58,13 @@ class TvcacheToolExecutor:
         ttl: Optional[int] = None,
         embed_tool_calls: bool = False,
         observer: Optional[ExecutionObserver] = None,
+        snapshot_filter: Optional[Callable[[ToolCall], bool]] = None,
     ):
+        """snapshot_filter(call), if given, is asked before each snapshot the
+        policy wants right after call; False skips that snapshot. Skipping one
+        never changes a cached value: a later restore just starts from a
+        shallower snapshot and replays more. The replay cost stays counted, so
+        the next stateful call snapshots instead."""
         self.client = TVCacheClient(host, port)
         self.tool_call_env_class = tool_call_env_class
         self.tool_call_class = tool_call_class
@@ -93,6 +99,8 @@ class TvcacheToolExecutor:
         self.logger = logging.getLogger(__name__)
         self.fork_generator: Optional[AbstractForkGenerator] = None
         self._pending_stops: List[asyncio.Task] = []
+        self.snapshot_filter = snapshot_filter
+        self.skipped_snapshots = 0
 
     async def __aenter__(self) -> "TvcacheToolExecutor":
         await self.client.connect()
@@ -395,7 +403,15 @@ class TvcacheToolExecutor:
 
         sandbox_id = None
         
-        if tool_call.will_mutate_state() and self.snapshot_policy.should_snapshot():
+        wants_snapshot = tool_call.will_mutate_state() and self.snapshot_policy.should_snapshot()
+        if wants_snapshot and self.snapshot_filter is not None and not self._snapshot_allowed(tool_call):
+            wants_snapshot = False
+            self.skipped_snapshots += 1
+            self.logger.debug(
+                f"[ENV]: Skipping the snapshot after {tool_call.serialize()} "
+                f"for rollout {self.rollout_id}"
+            )
+        if wants_snapshot:
             unsnapshotted_runtime = self.snapshot_policy.unsnapshotted_runtime
             snapshot_threshold = self.snapshot_policy.threshold()
             fst = time.perf_counter()
@@ -437,6 +453,14 @@ class TvcacheToolExecutor:
             self._schedule_stop(
                 self.tool_call_env_class(task_name=self.task_name, env_id=sandbox_id)
             )
+
+    def _snapshot_allowed(self, tool_call: ToolCall) -> bool:
+        """snapshot_filter's answer; a filter that raises allows the snapshot."""
+        try:
+            return bool(self.snapshot_filter(tool_call))
+        except Exception as error:
+            self.logger.warning(f"[ENV]: snapshot_filter failed: {error!r}")
+            return True
 
     def _start_embedding(self, tool_call: ToolCall) -> Optional[asyncio.Future]:
         """Embeds a stateful call in the background so it overlaps with execution."""
