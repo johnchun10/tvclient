@@ -1,7 +1,7 @@
 """tvclient: async Python client library for the TVCache server."""
 
 from tvclient.client import FindResult, SandboxLease, TVCacheClient
-from tvclient.contraction import Contractor
+from tvclient.contraction import Contractor, ReplayObserver
 from tvclient.embedding import (
     Embedder,
     SentenceTransformerEmbedder,
@@ -47,6 +47,7 @@ __all__ = [
     "SandboxCandidate",
     "SandboxEvictionRecord",
     "SandboxLease",
+    "ReplayObserver",
     "SandboxManager",
     "SentenceTransformerEmbedder",
     "Sibling",

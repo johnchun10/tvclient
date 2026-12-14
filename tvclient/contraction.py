@@ -11,6 +11,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import (
+    Any,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -29,6 +30,27 @@ from tvclient.sandbox import Sandbox
 from tvclient.tool_call import ToolCall
 
 logger = logging.getLogger(__name__)
+
+
+class ReplayObserver:
+    """Learns from contraction's replays which calls leave a sandbox's state
+    unchanged. The default observes nothing.
+
+    For each replayed call that wants() accepts, materialize takes state_key()
+    before and after the call and passes record() whether the two are equal.
+    A failing state_key() returns None, and that call is then not recorded.
+    """
+
+    def wants(self, call: str) -> bool:
+        """Whether to observe this serialized call."""
+        return False
+
+    async def state_key(self, sandbox: Sandbox) -> Optional[Any]:
+        """A value that is equal for two sandboxes in the same state, or None."""
+        return None
+
+    def record(self, call: str, unchanged: bool) -> None:
+        """Called with whether the serialized call left the state unchanged."""
 
 
 class SandboxBudget:
@@ -137,6 +159,7 @@ async def materialize(
     task_id: str,
     path: List[str],
     restore_snapshots: bool = True,
+    observer: Optional[ReplayObserver] = None,
 ) -> Optional[Materialized]:
     """Builds a live sandbox at path, or returns None if the workload can't.
 
@@ -145,6 +168,7 @@ async def materialize(
     always starts fresh and replays all of path, for a sandbox manager that
     can't reach the cache's snapshots (e.g. on another node). The sandbox is
     never snapshotted, and the caller must stop it. Server errors propagate.
+    With an observer, chosen replayed calls are also probed (see ReplayObserver).
     """
     started = None
     try:
@@ -162,10 +186,22 @@ async def materialize(
         return None
     sandbox, calls, restored = started
     try:
+        before: Optional[Any] = None  # The state key before the next call, if probed
         for call in calls:
+            serialized = call.serialize()
+            observe = observer is not None and observer.wants(serialized)
+            if observe and before is None:
+                before = await _state_key(observer, sandbox)
             result = await sandbox.execute(call)
             if result.startswith("Failed to execute"):
                 raise RuntimeError(f"replay failed with {result[:200]!r}")
+            if observe and before is not None:
+                after = await _state_key(observer, sandbox)
+                if after is not None:
+                    observer.record(serialized, after == before)
+                before = after
+            else:
+                before = None
     except Exception as error:
         _log_unavailable(task_id, path, error)
         await _stop_quietly(sandbox)
@@ -174,6 +210,15 @@ async def materialize(
         await _stop_quietly(sandbox)
         raise
     return Materialized(sandbox, restored=restored, replayed=len(calls))
+
+
+async def _state_key(observer: ReplayObserver, sandbox: Sandbox) -> Optional[Any]:
+    """observer.state_key(sandbox), or None if it raises an Exception."""
+    try:
+        return await observer.state_key(sandbox)
+    except Exception as error:
+        logger.debug(f"[CONTRACT]: State probe failed: {error!r}")
+        return None
 
 
 class SandboxPool:
@@ -197,11 +242,14 @@ class SandboxPool:
         undecided: Callable[[int], int],
         holder: Optional[str] = None,
         restore_snapshots: bool = True,
+        observer: Optional[ReplayObserver] = None,
     ):
         """holder names the pool's budget tokens; it defaults to task_id.
-        restore_snapshots=False builds every sandbox fresh (see materialize)."""
+        restore_snapshots=False builds every sandbox fresh (see materialize).
+        observer watches the replays (see ReplayObserver)."""
         self._holder = task_id if holder is None else holder
         self._restore_snapshots = restore_snapshots
+        self._observer = observer
         self._client = client
         self._budget = budget
         self._stop = stop
@@ -276,6 +324,7 @@ class SandboxPool:
             self._task_id,
             path,
             self._restore_snapshots,
+            self._observer,
         )
         if made is None:
             self.unavailable.add(index)
@@ -492,6 +541,7 @@ async def run_job(
     summary: JobSummary,
     spawn: Optional[Callable[[Awaitable[None]], None]] = None,
     restore_snapshots: bool = True,
+    observer: Optional[ReplayObserver] = None,
 ) -> None:
     """Contracts task_id depth by depth until no deeper nodes exist or stop is set.
 
@@ -525,6 +575,7 @@ async def run_job(
                         summary,
                         spawn,
                         restore_snapshots,
+                        observer,
                     )
                     if stop.is_set():
                         return
@@ -549,6 +600,7 @@ async def _contract_group(
     summary: JobSummary,
     spawn: Optional[Callable[[Awaitable[None]], None]] = None,
     restore_snapshots: bool = True,
+    observer: Optional[ReplayObserver] = None,
 ) -> None:
     """Compares one group's pairs with a fresh pool, applies the result, then
     stops the pool's sandboxes (see run_job for spawn).
@@ -575,6 +627,7 @@ async def _contract_group(
             tracker.undecided,
             holder,
             restore_snapshots,
+            observer,
         )
         try:
             summary.comparisons += await compare_group(group.pairs, tracker, pool, stop)
@@ -634,12 +687,15 @@ class Contractor:
         timeout: float = 5,
         on_summary: Optional[Callable[[str, "JobSummary"], None]] = None,
         restore_snapshots: bool = True,
+        observer: Optional[ReplayObserver] = None,
     ):
         """on_summary(task_id, summary) is called when each job ends.
 
         restore_snapshots=False builds every sandbox from a fresh start and
         replays its whole path, for an env_class whose manager can't reach the
         cache's snapshots, such as one on a separate node.
+
+        observer watches every job's replays (see ReplayObserver).
         """
         if not (_is_number(similarity_threshold) and -1 <= similarity_threshold <= 1):
             raise ValueError(
@@ -661,6 +717,7 @@ class Contractor:
         self._cleanups: Set[asyncio.Task] = set()  # Groups stopping their sandboxes
         self._on_summary = on_summary
         self._restore_snapshots = restore_snapshots
+        self._observer = observer
 
     def start(self, task_id: str) -> None:
         """Starts contracting task_id unless its job is still running or stopping.
@@ -735,6 +792,7 @@ class Contractor:
                 summary,
                 self._spawn_cleanup,
                 self._restore_snapshots,
+                self._observer,
             )
         except Exception:
             logger.exception(f"[CONTRACT]: Job for {task_id} crashed")
