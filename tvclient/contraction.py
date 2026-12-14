@@ -6,11 +6,13 @@ import logging
 import math
 import numbers
 import time
+import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import (
     AsyncIterator,
+    Awaitable,
     Callable,
     Deque,
     Dict,
@@ -30,7 +32,11 @@ logger = logging.getLogger(__name__)
 
 
 class SandboxBudget:
-    """Shares pair tokens among contraction jobs, one job per task.
+    """Shares pair tokens among contraction jobs.
+
+    Tokens are held per holder: each sibling group a job works on is its own
+    holder, so a group still stopping its sandboxes after its job ended keeps
+    its tokens apart from a new job for the same task.
 
     Each token lets a job keep two more live sandboxes, so there are
     max_sandboxes // 2 tokens. An odd cap leaves one slot unused. A task waits
@@ -130,17 +136,23 @@ async def materialize(
     tool_call_class: Type[ToolCall],
     task_id: str,
     path: List[str],
+    restore_snapshots: bool = True,
 ) -> Optional[Materialized]:
     """Builds a live sandbox at path, or returns None if the workload can't.
 
     Restores the deepest snapshot on path while leasing it, or starts a fresh
-    sandbox, then replays the rest of path. The sandbox is never snapshotted,
-    and the caller must stop it. Server errors propagate.
+    sandbox, then replays the rest of path. Without restore_snapshots it
+    always starts fresh and replays all of path, for a sandbox manager that
+    can't reach the cache's snapshots (e.g. on another node). The sandbox is
+    never snapshotted, and the caller must stop it. Server errors propagate.
     """
     started = None
     try:
-        async with await client.lease_sandbox(task_id, path) as lease:
-            started = await _start(env_class, tool_call_class, task_id, path, lease)
+        if restore_snapshots:
+            async with await client.lease_sandbox(task_id, path) as lease:
+                started = await _start(env_class, tool_call_class, task_id, path, lease)
+        else:
+            started = await _start(env_class, tool_call_class, task_id, path, None)
     except BaseException:
         if started is not None:
             sandbox, _, _ = started
@@ -183,7 +195,13 @@ class SandboxPool:
         parent_path: List[str],
         children: List[Sibling],
         undecided: Callable[[int], int],
+        holder: Optional[str] = None,
+        restore_snapshots: bool = True,
     ):
+        """holder names the pool's budget tokens; it defaults to task_id.
+        restore_snapshots=False builds every sandbox fresh (see materialize)."""
+        self._holder = task_id if holder is None else holder
+        self._restore_snapshots = restore_snapshots
         self._client = client
         self._budget = budget
         self._stop = stop
@@ -222,7 +240,7 @@ class SandboxPool:
         """
         if i == j:
             raise ValueError(f"a pair needs two children, got {i} twice")
-        if not self._budget.tokens_held(self._task_id):
+        if not self._budget.tokens_held(self._holder):
             raise RuntimeError(f"task {self._task_id} holds no budget tokens")
         self._pinned.update((i, j))
         try:
@@ -247,12 +265,17 @@ class SandboxPool:
     async def _get(self, index: int) -> Optional[Sandbox]:
         if index in self._live:
             return self._live[index]
-        if len(self._live) >= 2 * self._budget.tokens_held(self._task_id):
-            if not await self._budget.take_token(self._task_id, self._stop):
+        if len(self._live) >= 2 * self._budget.tokens_held(self._holder):
+            if not await self._budget.take_token(self._holder, self._stop):
                 await self._evict()
         path = self._parent_path + [self._children[index].calls[0]]
         made = await materialize(
-            self._client, self._env_class, self._tool_call_class, self._task_id, path
+            self._client,
+            self._env_class,
+            self._tool_call_class,
+            self._task_id,
+            path,
+            self._restore_snapshots,
         )
         if made is None:
             self.unavailable.add(index)
@@ -467,12 +490,20 @@ async def run_job(
     port: int,
     timeout: float,
     summary: JobSummary,
+    spawn: Optional[Callable[[Awaitable[None]], None]] = None,
+    restore_snapshots: bool = True,
 ) -> None:
     """Contracts task_id depth by depth until no deeper nodes exist or stop is set.
 
     Uses its own client. Applies each group before the next, including a group
     cut short by stop. A server connection failure is logged and ends the job.
     Other errors propagate.
+
+    A group's sandboxes are stopped after its apply. With spawn, that cleanup
+    is handed to spawn and the job goes on without waiting for it; the group
+    keeps its budget tokens until its sandboxes are stopped. Without spawn,
+    the job waits for it. restore_snapshots=False builds every sandbox fresh
+    (see materialize).
     """
     if stop.is_set():
         return
@@ -492,6 +523,8 @@ async def run_job(
                         task_id,
                         group,
                         summary,
+                        spawn,
+                        restore_snapshots,
                     )
                     if stop.is_set():
                         return
@@ -514,15 +547,20 @@ async def _contract_group(
     task_id: str,
     group: SiblingGroup,
     summary: JobSummary,
+    spawn: Optional[Callable[[Awaitable[None]], None]] = None,
+    restore_snapshots: bool = True,
 ) -> None:
-    """Compares one group's pairs with a fresh pool, then applies the result.
+    """Compares one group's pairs with a fresh pool, applies the result, then
+    stops the pool's sandboxes (see run_job for spawn).
 
     Does nothing if stop is set before the group gets a token.
     """
     summary.groups += 1
     summary.similar_pairs += len(group.pairs)
-    if not await budget.take_token(task_id, stop):
+    holder = f"{task_id}#{uuid.uuid4().hex}"
+    if not await budget.take_token(holder, stop):
         return
+    pool: Optional[SandboxPool] = None
     try:
         tracker = EquivalenceTracker(group.children, group.pairs)
         pool = SandboxPool(
@@ -535,6 +573,8 @@ async def _contract_group(
             group.parent_path,
             group.children,
             tracker.undecided,
+            holder,
+            restore_snapshots,
         )
         try:
             summary.comparisons += await compare_group(group.pairs, tracker, pool, stop)
@@ -548,16 +588,30 @@ async def _contract_group(
             summary.pairs_decided += sum(
                 tracker.is_decided(pair.i, pair.j) for pair in group.pairs
             )
+        result = tracker.result()
+        applied = await client.apply_contraction(
+            task_id, group.parent_path, result.classes, result.settled
+        )
+        summary.merges += applied.merged_classes
+        if applied.merged_classes:
+            summary.merged_nodes += sum(len(members) - 1 for members in result.classes)
+    finally:
+        cleanup = _release_pool(pool, budget, holder)
+        if spawn is None:
+            await cleanup
+        else:
+            spawn(cleanup)
+
+
+async def _release_pool(
+    pool: Optional[SandboxPool], budget: SandboxBudget, holder: str
+) -> None:
+    """Stops the pool's sandboxes, then returns its budget tokens."""
+    try:
+        if pool is not None:
             await pool.clear()
     finally:
-        budget.release_tokens(task_id)
-    result = tracker.result()
-    applied = await client.apply_contraction(
-        task_id, group.parent_path, result.classes, result.settled
-    )
-    summary.merges += applied.merged_classes
-    if applied.merged_classes:
-        summary.merged_nodes += sum(len(members) - 1 for members in result.classes)
+        budget.release_tokens(holder)
 
 
 class Contractor:
@@ -579,8 +633,14 @@ class Contractor:
         port: int = 7878,
         timeout: float = 5,
         on_summary: Optional[Callable[[str, "JobSummary"], None]] = None,
+        restore_snapshots: bool = True,
     ):
-        """on_summary(task_id, summary) is called when each job ends."""
+        """on_summary(task_id, summary) is called when each job ends.
+
+        restore_snapshots=False builds every sandbox from a fresh start and
+        replays its whole path, for an env_class whose manager can't reach the
+        cache's snapshots, such as one on a separate node.
+        """
         if not (_is_number(similarity_threshold) and -1 <= similarity_threshold <= 1):
             raise ValueError(
                 "similarity_threshold must be a finite number from -1 to 1, "
@@ -598,7 +658,9 @@ class Contractor:
         self._port = port
         self._timeout = timeout
         self._jobs: Dict[str, Tuple[asyncio.Task, asyncio.Event]] = {}
+        self._cleanups: Set[asyncio.Task] = set()  # Groups stopping their sandboxes
         self._on_summary = on_summary
+        self._restore_snapshots = restore_snapshots
 
     def start(self, task_id: str) -> None:
         """Starts contracting task_id unless its job is still running or stopping.
@@ -613,11 +675,14 @@ class Contractor:
         job.add_done_callback(lambda done: self._forget(task_id, done))
 
     async def stop(self, task_id: str) -> None:
-        """Stops task_id's job and waits for its last apply and sandbox cleanup.
+        """Stops task_id's job and waits for its last apply.
 
         The training loop must await this before scheduling the task's next
         rollouts. Returns at once if no job is running, and never raises for a
-        crashed job. A sandbox call that hangs keeps it waiting.
+        crashed job. The job's sandboxes are stopped in the background after
+        its last apply, holding their budget tokens until they are gone, so
+        rollouts don't wait for them. A sandbox call that hangs before the
+        apply keeps it waiting.
         """
         if task_id not in self._jobs:
             return
@@ -632,6 +697,21 @@ class Contractor:
         """
         while self._jobs:
             await asyncio.gather(*(self.stop(task_id) for task_id in list(self._jobs)))
+        while self._cleanups:
+            await asyncio.wait(set(self._cleanups))
+
+    def _spawn_cleanup(self, cleanup: Awaitable[None]) -> None:
+        """Runs a group's sandbox cleanup in the background until it's done."""
+        task = asyncio.ensure_future(cleanup)
+        self._cleanups.add(task)
+        task.add_done_callback(self._cleanup_done)
+
+    def _cleanup_done(self, task: asyncio.Task) -> None:
+        self._cleanups.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.error(
+                "[CONTRACT]: Sandbox cleanup failed", exc_info=task.exception()
+            )
 
     def _forget(self, task_id: str, job: asyncio.Task) -> None:
         """Removes task_id's entry if it still belongs to job."""
@@ -653,6 +733,8 @@ class Contractor:
                 self._port,
                 self._timeout,
                 summary,
+                self._spawn_cleanup,
+                self._restore_snapshots,
             )
         except Exception:
             logger.exception(f"[CONTRACT]: Job for {task_id} crashed")
@@ -683,13 +765,14 @@ async def _start(
     tool_call_class: Type[ToolCall],
     task_id: str,
     path: List[str],
-    lease: SandboxLease,
+    lease: Optional[SandboxLease],
 ) -> Optional[Tuple[Sandbox, List[ToolCall], bool]]:
-    """Rebuilds the calls to replay, then restores the snapshot or starts fresh.
+    """Rebuilds the calls to replay, then restores the snapshot or starts fresh
+    (always fresh without a lease).
 
     Returns None if the workload fails, after stopping any sandbox that went live.
     """
-    snapshot_id = lease.sandbox_id
+    snapshot_id = lease.sandbox_id if lease is not None else None
     depth = len(lease.sandbox_path) if snapshot_id is not None else 0
     env: Optional[Sandbox] = None
     try:
